@@ -1,0 +1,267 @@
+//@version=6
+// ============================================================================
+// Void Ribbon Pro (v2.2.5 AutoTF — Long Only)
+// - BUY entries (trend + optional chop)
+// - SELL = long exit (trail/swing/slow-EMA or EMA crossdown)
+// - Auto timeframe tuning for thresholds
+// - No shorts, no COVER
+// ============================================================================
+
+indicator("Void Ribbon Pro (v2.2.5)", shorttitle="Void Ribbon Pro", overlay=true, max_labels_count=500)
+
+// ---------------- Inputs ----------------
+groupCore   = "Baselines"
+fastLenIn   = input.int(21, "Fast EMA (base)", minval=1, group=groupCore)
+slowLenIn   = input.int(34, "Slow EMA (base)", minval=1, group=groupCore)
+trendLen    = input.int(200, "Trend EMA (LT)", minval=1, group=groupCore)
+useHTF      = input.bool(true, "Confirm with Higher TF trend", group=groupCore)
+htfTF       = input.timeframe("240", "HTF (e.g., 240=4H / 1D)", group=groupCore)
+
+groupSession = "Session / Preset"
+useSession   = input.bool(false, "Use session filter", group=groupSession)
+sess         = input.session("0930-1600", "Session (exchange time)", group=groupSession)
+usePreset    = input.bool(true, "Use preset (Agg/Bal/Cons)", group=groupSession)
+preset       = input.string("Balanced", "Preset", options=["Aggressive","Balanced","Conservative"], group=groupSession)
+
+groupRibbon  = "Ribbon (visual / pullback)"
+emaLen1 = input.int(8,  "Ribbon EMA 1", minval=1, group=groupRibbon)
+emaLen2 = input.int(13, "Ribbon EMA 2", minval=1, group=groupRibbon)
+emaLen3 = input.int(21, "Ribbon EMA 3", minval=1, group=groupRibbon)
+emaLen4 = input.int(34, "Ribbon EMA 4", minval=1, group=groupRibbon)
+emaLen5 = input.int(55, "Ribbon EMA 5", minval=1, group=groupRibbon)
+emaLen6 = input.int(89, "Ribbon EMA 6", minval=1, group=groupRibbon)
+pullbackBars = input.int(8, "Pullback lookback (bars)", minval=1, group=groupRibbon)
+softPullback = input.bool(true, "Soft pullback (touch ribbon)", group=groupRibbon)
+
+groupScore  = "Composite Score"
+trendScoreThreshIn = input.int(70, "Trend regime: score >=", minval=10, maxval=100, step=1, group=groupScore)
+chopScoreThreshIn  = input.int(55, "Chop regime: score >=",  minval=10, maxval=100, step=1, group=groupScore)
+minSpreadATRIn     = input.float(0.20, "Min EMA spread (ATR multiples)", minval=0.0, step=0.05, group=groupScore)
+minADXIn           = input.float(16.0, "Min ADX (trend strength)", minval=0, step=0.5, group=groupScore)
+rocLen             = input.int(5, "ROC length", minval=1, group=groupScore)
+obvLookback        = input.int(5, "OBV slope lookback", minval=1, group=groupScore)
+cooldownIn         = input.int(6, "Cooldown bars after BUY", minval=0, group=groupScore)
+
+groupRegime = "Regime / Adaptive"
+regimeADXCutIn = input.float(17.0, "Regime ADX cut (trend if >=)", minval=0, step=0.5, group=groupRegime)
+adaptMin       = input.float(0.75, "Adaptive speed min", minval=0.3, maxval=1.5, step=0.05, group=groupRegime)
+adaptMax       = input.float(1.30, "Adaptive speed max", minval=0.7, maxval=2.0, step=0.05, group=groupRegime)
+atrLenBase     = input.int(200, "ATR baseline length (for adaptation)", minval=50, group=groupRegime)
+
+groupExit   = "Exit / Risk"
+atrTrailMult= input.float(2.0, "ATR trailing stop (x ATR)", minval=0.5, step=0.1, group=groupExit)
+swingExitLen= input.int(10, "Exit if close < swing-low (bars)", minval=2, group=groupExit)
+hardExitEMA = input.bool(true, "Also exit if Close < Slow EMA", group=groupExit)
+
+groupSignals = "Signals / Alerts"
+confirmOnClose = input.bool(true,  "Confirm on bar close (no intrabar alerts)", group=groupSignals)
+intrabarAlerts = input.bool(false, "Allow intrabar alert firing", group=groupSignals)
+oneLabelPerBar = input.bool(true,  "Prevent multiple labels per bar", group=groupSignals)
+enableChopBuys = input.bool(false, "Enable CHOP regime buys (mean reversion)", group=groupSignals)
+
+groupAuto = "Auto / Timeframe"
+autoTF    = input.bool(true, "Auto-tune by timeframe", group=groupAuto)
+
+groupViz    = "Visuals"
+showLabels  = input.bool(true, "Show BUY/SELL labels", group=groupViz)
+showEMAs    = input.bool(true, "Show fast/slow/trend EMAs", group=groupViz)
+showRibbon  = input.bool(true, "Show ribbon EMAs", group=groupViz)
+showScore   = input.bool(false, "Show compact score table (top-right)", group=groupViz)
+hideStatusNums = input.bool(true, "Hide numbers next to name (status line)", group=groupViz)
+
+dispCtx = hideStatusNums ? display.pane : display.all
+
+// ---------------- Helpers ----------------
+f_clamp(x, lo, hi) =>
+    math.min(math.max(x, lo), hi)
+
+f_tf_minutes() =>
+    timeframe.isseconds ? math.max(1.0, timeframe.multiplier / 60.0) :
+     timeframe.isminutes ? timeframe.multiplier * 1.0 :
+     timeframe.isdaily   ? 1440.0 :
+     timeframe.isweekly  ? 10080.0 :
+     timeframe.ismonthly ? 43200.0 : 60.0
+
+tfMin = f_tf_minutes()
+isMicro   = tfMin <= 3
+isFast    = tfMin > 3   and tfMin <= 15
+isIntraday= tfMin > 15  and tfMin <= 60
+isSwing   = tfMin > 60  and tfMin <= 240
+isHigher  = tfMin > 240
+
+// ---------------- Core calcs ----------------
+atr   = ta.atr(14)
+atrB  = ta.sma(atr, atrLenBase)
+volR  = f_clamp(atr / math.max(atrB, 1e-10), adaptMin, adaptMax)
+
+fastLen = math.round(fastLenIn * volR)
+slowLen = math.round(slowLenIn * volR)
+
+fastK = 2.0 / (fastLen + 1.0)
+slowK = 2.0 / (slowLen + 1.0)
+var float emaFast = na
+var float emaSlow = na
+emaFast := na(emaFast[1]) ? close : emaFast[1] + fastK * (close - emaFast[1])
+emaSlow := na(emaSlow[1]) ? close : emaSlow[1] + slowK * (close - emaSlow[1])
+
+trendEMA = ta.ema(close, trendLen)
+htfTrend = request.security(syminfo.tickerid, htfTF, ta.ema(close, trendLen), lookahead=barmerge.lookahead_off)
+
+// Wilder ADX for regime/score
+f_adx(len) =>
+    up   = ta.change(high)
+    down = -ta.change(low)
+    plusDM  = na(up)   ? 0.0 : (up   > down and up   > 0 ? up   : 0.0)
+    minusDM = na(down) ? 0.0 : (down > up   and down > 0 ? down : 0.0)
+    trur    = ta.atr(len)
+    plusDI  = 100.0 * ta.rma(plusDM,  len) / math.max(trur, 1e-10)
+    minusDI = 100.0 * ta.rma(minusDM, len) / math.max(trur, 1e-10)
+    dx      = 100.0 * math.abs(plusDI - minusDI) / math.max(plusDI + minusDI, 1e-10)
+    ta.rma(dx, len)
+adx = f_adx(14)
+
+// Ribbon & pullback
+float r1 = ta.ema(close, emaLen1)
+float r2 = ta.ema(close, emaLen2)
+float r3 = ta.ema(close, emaLen3)
+float r4 = ta.ema(close, emaLen4)
+float r5 = ta.ema(close, emaLen5)
+float r6 = ta.ema(close, emaLen6)
+ribTop = math.max(math.max(math.max(r1, r2), math.max(r3, r4)), math.max(r5, r6))
+ribBot = math.min(math.min(math.min(r1, r2), math.min(r3, r4)), math.min(r5, r6))
+lbLow  = ta.lowest(low,  pullbackBars)
+lbHigh = ta.highest(high, pullbackBars)
+pulledStrict = (lbLow <= ribTop) and (lbHigh >= ribBot)
+pulledSoft   = (lbLow <= ribTop) or  (lbHigh >= ribBot)
+pulledCheck  = softPullback ? pulledSoft : pulledStrict
+
+// Momentum & OBV
+roc  = 100.0 * (close - close[rocLen]) / math.max(close[rocLen], 1e-10)
+rsi  = ta.rsi(close, 14)
+var float obv = 0.0
+obv := nz(obv[1]) + (close > close[1] ? volume : close < close[1] ? -volume : 0.0)
+obvSlope = obv - nz(obv[obvLookback])
+
+// Cross helpers & session
+emaSpread      = math.abs(emaFast - emaSlow)
+xUp            = ta.crossover(emaFast, emaSlow)
+xDown          = ta.crossunder(emaFast, emaSlow)
+crossCloseFast = ta.crossover(close, emaFast)
+rsiCross50     = ta.crossover(rsi, 50)
+inSess = useSession ? not na(time(timeframe.period, sess)) : true
+
+// ---------------- Auto-TF overrides ----------------
+base_trendScoreThresh = usePreset ? (preset=="Aggressive"?60:(preset=="Conservative"?80:70)) : trendScoreThreshIn
+base_chopScoreThresh  = usePreset ? (preset=="Aggressive"?50:(preset=="Conservative"?60:55)) : chopScoreThreshIn
+base_minSpreadATR     = usePreset ? (preset=="Aggressive"?0.15:(preset=="Conservative"?0.25:0.20)) : minSpreadATRIn
+base_minADX           = usePreset ? (preset=="Aggressive"?14.0:(preset=="Conservative"?18.0:minADXIn)) : minADXIn
+base_regimeADXCut     = usePreset ? (preset=="Aggressive"?16.0:(preset=="Conservative"?19.0:regimeADXCutIn)) : regimeADXCutIn
+base_cooldown         = cooldownIn
+
+trendScoreThresh = autoTF ? (isMicro?82 : isFast?78 : isIntraday?74 : isSwing?70 : 68) : base_trendScoreThresh
+chopScoreThresh  = autoTF ? (isMicro?60 : isFast?58 : isIntraday?56 : isSwing?55 : 55) : base_chopScoreThresh
+minSpreadATR     = autoTF ? (isMicro?0.35: isFast?0.30: isIntraday?0.25: isSwing?0.20: 0.18) : base_minSpreadATR
+minADX           = autoTF ? (isMicro?20.0: isFast?18.5: isIntraday?17.0: isSwing?16.0: 15.0) : base_minADX
+regimeADXCut     = autoTF ? (isMicro?20.0: isFast?18.5: isIntraday?17.5: isSwing?17.0: 16.0) : base_regimeADXCut
+cooldown         = autoTF ? (isMicro?8    : isFast?7    : isIntraday?6    : isSwing?5    : 4   ) : base_cooldown
+
+spreadOK = emaSpread >= (minSpreadATR * atr)
+
+// ---------------- Regime ----------------
+emaSlope    = ta.linreg(emaFast, 5, 0) - ta.linreg(emaFast, 5, 1)
+regimeTrend = (adx >= regimeADXCut) and (emaFast > emaSlow) and (emaSlope >= 0)
+regimeChop  = not regimeTrend
+
+// ---------------- Composite score (0..100) ----------------
+trendScore  = 0.0
+trendScore += (close > trendEMA ? 12.0 : 0.0)
+trendScore += (emaFast > emaSlow ? 12.0 : 0.0)
+trendScore += (not useHTF or close > htfTrend ? 8.0 : 0.0)
+align = (r1>r2?1:0) + (r2>r3?1:0) + (r3>r4?1:0) + (r4>r5?1:0) + (r5>r6?1:0)
+trendScore += 8.0 * align / 5.0
+momScore  = (roc > 0 ? 10.0 : 0.0) + (rsi > 50 ? 10.0 : 0.0) + (adx >= minADX ? 10.0 : 0.0)
+locScore  = (spreadOK ? 10.0 : 0.0) + ((close > ribBot and close < ribTop) ? 10.0 : 0.0)
+voluScore = (obvSlope > 0 ? 10.0 : 0.0)
+totalScore = trendScore + momScore + locScore + voluScore
+
+// ---------------- Entries (Longs only) ----------------
+mid      = ta.ema(close, 20)
+devMR    = 1.5 * atr
+lowerMR  = mid - devMR
+
+trendBuy = regimeTrend and (totalScore >= trendScoreThresh) and pulledCheck and (xUp or crossCloseFast)
+chopBuy  = regimeChop and enableChopBuys and (close < lowerMR) and rsiCross50 and (obvSlope > 0)
+
+var int lastBuyBar = na
+cooldownOK = na(lastBuyBar) ? true : (bar_index - lastBuyBar >= cooldown)
+buyEntryRaw = inSess and cooldownOK and (trendBuy or chopBuy)
+barOK = confirmOnClose ? barstate.isconfirmed : true
+buyEntry = buyEntryRaw and barOK
+if buyEntry
+    lastBuyBar := bar_index
+
+// ---------------- Exits (SELL = long exit) ----------------
+var int   pos   = 0
+var float trail = na
+swingLow = ta.lowest(low, swingExitLen)
+exitTrail = (pos == 1) and not na(trail) and close < trail
+exitSwing = (pos == 1) and close < swingLow
+exitEMA   = (pos == 1) and hardExitEMA and close < emaSlow
+sellExitRaw = exitTrail or exitSwing or exitEMA or ((pos == 1) and xDown)
+sellExit = sellExitRaw and barOK
+
+if sellExit
+    pos := 0
+    trail := na
+else if buyEntry
+    pos := 1
+    trail := close - atrTrailMult * atr
+else if pos == 1
+    trail := math.max(trail, close - atrTrailMult * atr)
+
+// ---------------- Visuals ----------------
+rColUp = color.new(color.lime, 0)
+rColDn = color.new(color.red, 0)
+plot(showRibbon ? r1 : na, color=emaFast>emaSlow?rColUp:rColDn, title="Ribbon EMA 1", linewidth=1, display=dispCtx)
+plot(showRibbon ? r2 : na, color=emaFast>emaSlow?rColUp:rColDn, title="Ribbon EMA 2", linewidth=1, display=dispCtx)
+plot(showRibbon ? r3 : na, color=emaFast>emaSlow?rColUp:rColDn, title="Ribbon EMA 3", linewidth=1, display=dispCtx)
+plot(showRibbon ? r4 : na, color=emaFast>emaSlow?rColUp:rColDn, title="Ribbon EMA 4", linewidth=1, display=dispCtx)
+plot(showRibbon ? r5 : na, color=emaFast>emaSlow?rColUp:rColDn, title="Ribbon EMA 5", linewidth=1, display=dispCtx)
+plot(showRibbon ? r6 : na, color=emaFast>emaSlow?rColUp:rColDn, title="Ribbon EMA 6", linewidth=1, display=dispCtx)
+
+plot(showEMAs ? emaFast  : na, "Fast EMA (adaptive)", color=color.new(color.lime, 0), linewidth=2, display=dispCtx)
+plot(showEMAs ? emaSlow  : na, "Slow EMA (adaptive)", color=color.new(color.red,  0), linewidth=2, display=dispCtx)
+plot(showEMAs ? trendEMA : na, "Trend EMA",          color=color.new(color.silver, 50), display=dispCtx)
+plot(pos==1 ? trail : na, "ATR Trail", color=color.new(color.orange, 0), linewidth=2, style=plot.style_linebr, display=dispCtx)
+
+// ---------------- Labels & Alerts ----------------
+var int lastLabelBar = na
+canLabel = not oneLabelPerBar or (na(lastLabelBar) or lastLabelBar != bar_index)
+
+if showLabels and buyEntry and canLabel
+    label.new(bar_index, low,  "BUY",  style=label.style_label_up,   color=color.new(color.lime, 0),   textcolor=color.black)
+    lastLabelBar := bar_index
+if showLabels and sellExit and canLabel
+    label.new(bar_index, high, "SELL", style=label.style_label_down, color=color.new(color.orange, 0), textcolor=color.black)
+    lastLabelBar := bar_index
+
+fireBuy  = buyEntryRaw  and (confirmOnClose or intrabarAlerts)
+fireSell = sellExitRaw  and (confirmOnClose or intrabarAlerts)
+alertcondition(fireBuy,  title="VRP BUY",  message="BUY: {{ticker}} {{interval}} close={{close}}")
+alertcondition(fireSell, title="VRP SELL", message="SELL: {{ticker}} {{interval}} close={{close}}")
+
+// ---------------- Compact score table ----------------
+var table t = na
+if showScore and barstate.islast
+    if na(t)
+        t := table.new(position.top_right, 2, 5, frame_color=color.new(color.white, 70), border_width=1)
+    table.cell(t, 0, 0, "TF(min)", text_color=color.white)
+    table.cell(t, 1, 0, str.tostring(math.round(tfMin)), text_color=color.white)
+    table.cell(t, 0, 1, "Score", text_color=color.white)
+    table.cell(t, 1, 1, str.tostring(math.round(totalScore)), text_color=color.white)
+    table.cell(t, 0, 2, "Regime", text_color=color.white)
+    table.cell(t, 1, 2, regimeTrend ? "TREND" : "CHOP", text_color=regimeTrend?color.lime:color.orange)
+    table.cell(t, 0, 3, "Thresh", text_color=color.white)
+    table.cell(t, 1, 3, str.tostring(regimeTrend?trendScoreThresh:chopScoreThresh), text_color=color.white)
+    table.cell(t, 0, 4, "InSess", text_color=color.white)
+    table.cell(t, 1, 4, inSess ? "YES" : "NO", text_color=inSess?color.lime:color.red)
