@@ -1,0 +1,2 @@
+# VoidRibbon
+trading view indicator
